@@ -22,14 +22,9 @@ $SkipTestsForPackage = @{
     "./cmd/..."         = @(
         "TestBytesToResetConfiguration",
         "TestBytesToJoinConfiguration",
-        "TestBytesToInitConfiguration",
-        "TestHollowNode/kubelet")
+        "TestBytesToInitConfiguration")
     "./pkg/kubelet/..." = @(
-        "TestAllocatedResourcesMatchStatus",
         "TestAllocatableMemoryPressure",
-        "TestComputePodActionsForPodResize",
-        "TestComputePodActionsForPodResize/Nothing_when_spec.Resources_and_status.Resources_are_equivalent",
-        "TestComputePodActionsForPodResize/Update_container_CPU_resources_to_equivalent_value",
         "TestCRIListPodStats",
         "TestGetTrustAnchorsBySignerNameCaching",
         "TestGRPCConnIsReused",
@@ -40,7 +35,6 @@ $SkipTestsForPackage = @{
         "TestNodeReclaimFuncs",
         "TestPrepareResources",
         "TestStorageLimitEvictions",
-        "TestToKubeContainerStatusWithResources/container_reporting_cpu_only",
         "TestUnprepareResources",
         "TestUpdateMemcgThreshold",
         "TestValidateKubeletConfiguration/KubeletCrashLoopBackOffMax_feature_gate_on,_no_crashLoopBackOff_config,_ok",
