@@ -516,6 +516,10 @@ spec:
       annotations:
         runtime: containerd
     spec:
+      # Opt out of Azure pre-provisioned VM (PPS) reuse: cloudbase-init does not
+      # re-provision PPS VMs, so they never apply this VM's customData and fail to join.
+      additionalTags:
+        MustNotReusePreprovisionedVM: "true"
       identity: UserAssigned
       image:
       osDisk:
