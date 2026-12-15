@@ -418,6 +418,8 @@ spec:
       annotations:
         runtime: containerd
     spec:
+      additionalTags:
+        MustNotReusePreprovisionedVM: "true"
       image:
         computeGallery:
           gallery: ClusterAPI-f72ceb4f-5159-4c26-a0fe-2ea738f0d019
