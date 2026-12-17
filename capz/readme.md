@@ -60,12 +60,48 @@ export REGISTRY="<registry>"
 export AZURE_SSH_PUBLIC_KEY_FILE="$HOME/.ssh/id_rsa.pub"
 ```
 
+With `ENABLE_AAD=true`, the AKS management cluster uses Microsoft Entra ID
+authentication and Azure RBAC. When creating or reusing the management cluster
+(`SKIP_CREATE` is not `true`), the script grants the current Azure CLI runner identity
+`Azure Kubernetes Service RBAC Cluster Admin`, scoped only to that AKS resource.
+The runner must already have `Microsoft.Authorization/roleAssignments/write`
+permission at that scope (for example, through Owner or User Access Administrator).
+The script waits up to 10 minutes for Kubernetes authorization before initializing
+Cluster API. This is separate from the kubelet identity's Contributor assignment.
+The cluster-scoped assignment is removed when the management cluster is deleted;
+it remains when cleanup is skipped.
+
+Sign in with `az login` before running the script. With `ENABLE_AAD=true`, after each
+management-cluster credential retrieval, the script runs `kubelogin convert-kubeconfig -l azurecli`
+on the management kubeconfig to use the current Azure CLI identity instead of
+device-code authentication. Before building artifacts or provisioning resources,
+the script reuses `kubelogin` from `PATH` or `TOOLS_BIN_DIR` (default:
+`capz/tools/bin`). If missing, it downloads the latest official Linux amd64 release
+into that directory and adds it to `PATH` for the script and its child processes.
+Automatic installation requires `unzip`, does not require sudo, and does not
+replace `kubectl`.
+
+By default (`ENABLE_AAD=false`), the management cluster is created without
+`--enable-aad` or `--enable-azure-rbac`. This mode uses local AKS credentials and skips
+`kubelogin` installation/conversion and the runner's AKS RBAC assignment.
+The kubelet identity's Contributor assignment is unchanged.
+
+To enable Microsoft Entra ID authentication and Azure RBAC:
+
+```bash
+export ENABLE_AAD=true
+```
+
+This setting does not reconfigure existing clusters. When reusing a management
+cluster, set `ENABLE_AAD` to match its authentication mode.
+
 #### Optional
 
 | ENV variable | Description |
 | ------------- | ------------ |
 | `API_SERVER_FEATURE_GATES` | Comma-separated list of feature-gates and their values to pass to the kube-apiserver (Defaults to "") |
 | `AZURE_LOCATION` | The azure region to deploy resources into. If not specified a random region will be selected) |
+| `ENABLE_AAD` | Set to `true` for Microsoft Entra ID authentication and Azure RBAC on the AKS management cluster, or `false` (default) for local AKS credentials. |
 | `KUBERNETES_VERSION` | Valid values are `latest` (default) and  `latest-1.xx` where x is valid kubernetes minor version such as `latest-1.24` |
 | `NODE_FEATURE_GATES` | Comma-seperated list of feature-gates and their values to pass to the kubelet (Defaults to "") |
 | `NODE_MACHINE_TYPE` | The [Azure vm size](https://learn.microsoft.com/en-us/azure/virtual-machines/sizes) to use for the nodes |
