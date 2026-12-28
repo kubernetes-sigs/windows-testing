@@ -7,6 +7,8 @@ set -o functrace
 
 SCRIPT_PATH=$(realpath "${BASH_SOURCE[0]}")
 SCRIPT_ROOT=$(dirname "${SCRIPT_PATH}")
+export TOOLS_BIN_DIR="${TOOLS_BIN_DIR:-$SCRIPT_ROOT/tools/bin}"
+export ENABLE_AAD="${ENABLE_AAD:-false}"
 export MANAGEMENT_KUBECONFIG="${SCRIPT_ROOT}/management.kubeconfig"
 export CAPZ_DIR="${CAPZ_DIR:-"${GOPATH}/src/sigs.k8s.io/cluster-api-provider-azure"}"
 : "${CAPZ_DIR:?Environment variable empty or not defined.}"
@@ -37,7 +39,6 @@ main() {
     export TEMPLATE="${TEMPLATE:-"windows-ci.yaml"}"
     export CAPI_VERSION="${CAPI_VERSION:-"v1.12.2"}"
     export HELM_VERSION=v3.15.2
-    export TOOLS_BIN_DIR="${TOOLS_BIN_DIR:-$SCRIPT_ROOT/tools/bin}"
     export CONTAINERD_LOGGER="${CONTAINERD_LOGGER:-""}"
 
     # other config
@@ -84,6 +85,34 @@ main() {
     run_e2e_test
 }
 
+install_kubelogin(){
+    export PATH="$PATH:$TOOLS_BIN_DIR"
+    if [[ "${ENABLE_AAD}" == "false" ]]; then
+        return
+    fi
+    if command -v kubelogin > /dev/null 2>&1; then
+        return
+    fi
+    if ! command -v unzip > /dev/null 2>&1; then
+        log "ERROR: unzip is required to install kubelogin automatically" >&2
+        return 1
+    fi
+
+    log "install kubelogin into ${TOOLS_BIN_DIR}"
+    mkdir -p "${TOOLS_BIN_DIR}"
+    if ! (
+        local archive
+        archive=$(mktemp) || exit 1
+        trap 'rm -f -- "${archive}"' EXIT
+        curl --fail --retry 3 -L https://github.com/Azure/kubelogin/releases/latest/download/kubelogin-linux-amd64.zip -o "${archive}" &&
+            unzip -p "${archive}" bin/linux_amd64/kubelogin > "${TOOLS_BIN_DIR}/kubelogin" &&
+            chmod +x "${TOOLS_BIN_DIR}/kubelogin"
+    ); then
+        log "ERROR: Failed to install kubelogin" >&2
+        return 1
+    fi
+}
+
 install_tools(){
     CURL_RETRIES=3
     mkdir -p "$TOOLS_BIN_DIR"
@@ -91,7 +120,6 @@ install_tools(){
         log "install helm"
         curl --retry "$CURL_RETRIES" -L https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 -o "$TOOLS_BIN_DIR"/get_helm.sh
         chmod +x "$TOOLS_BIN_DIR"/get_helm.sh
-        PATH="$PATH:$TOOLS_BIN_DIR"
         USE_SUDO=false HELM_INSTALL_DIR="$TOOLS_BIN_DIR" DESIRED_VERSION="$HELM_VERSION" BINARY_NAME=helm "$TOOLS_BIN_DIR"/get_helm.sh
     fi
 
@@ -180,6 +208,59 @@ run_capz_e2e_cleanup() {
     fi
 }
 
+use_management_cluster(){
+    log "retrieving credentials for the AKS management cluster"
+    az aks get-credentials --resource-group "${CLUSTER_NAME}" --name "${CLUSTER_NAME}" -f "${MANAGEMENT_KUBECONFIG}" --overwrite-existing
+    if [[ "${ENABLE_AAD}" == "true" ]]; then
+        log "configuring Azure CLI authentication for the AKS management cluster"
+        kubelogin convert-kubeconfig --kubeconfig "${MANAGEMENT_KUBECONFIG}" -l azurecli
+    fi
+    export KUBECONFIG="${MANAGEMENT_KUBECONFIG}"
+}
+
+grant_management_cluster_access(){
+    local management_cluster_id runner_object_id runner_principal_type
+    management_cluster_id=$(az aks show --subscription "${AZURE_SUBSCRIPTION_ID}" --resource-group "${CLUSTER_NAME}" --name "${CLUSTER_NAME}" --query id --output tsv)
+    if [[ -z "${management_cluster_id}" || "${management_cluster_id}" == "None" ]]; then
+        log "ERROR: Unable to resolve the AKS management cluster resource ID" >&2
+        return 1
+    fi
+
+    runner_principal_type=$(az account show --subscription "${AZURE_SUBSCRIPTION_ID}" --query user.type --output tsv)
+    case "${runner_principal_type}" in
+        servicePrincipal) runner_principal_type="ServicePrincipal" ;;
+        user) runner_principal_type="User" ;;
+        *)
+            log "ERROR: Unsupported Azure CLI runner identity type: ${runner_principal_type}" >&2
+            return 1
+            ;;
+    esac
+
+    # Read the token's object ID so managed identities do not need Microsoft Graph access.
+    if ! runner_object_id=$(az account get-access-token --subscription "${AZURE_SUBSCRIPTION_ID}" --query accessToken --output tsv |
+        jq -Rer 'split(".")[1] | gsub("-"; "+") | gsub("_"; "/") | @base64d | fromjson | .oid | select(type == "string" and length > 0)'); then
+        log "ERROR: Unable to resolve the current Azure CLI runner object ID" >&2
+        return 1
+    fi
+
+    log "granting AKS RBAC Cluster Admin to runner ${runner_object_id} on ${management_cluster_id}"
+    if ! az role assignment create \
+        --assignee-object-id "${runner_object_id}" \
+        --assignee-principal-type "${runner_principal_type}" \
+        --role "Azure Kubernetes Service RBAC Cluster Admin" \
+        --scope "${management_cluster_id}" \
+        --output none; then
+        log "ERROR: Failed to grant runner access; the Azure CLI identity needs Microsoft.Authorization/roleAssignments/write on ${management_cluster_id}" >&2
+        return 1
+    fi
+
+    log "waiting up to 10 minutes for runner AKS RBAC permissions to propagate"
+    if ! timeout --foreground 600 bash -c "until kubectl --kubeconfig \"${MANAGEMENT_KUBECONFIG}\" auth can-i '*' '*' --all-namespaces --request-timeout=10s; do sleep 10; done"; then
+        log "ERROR: Runner AKS RBAC permissions did not become effective within 10 minutes" >&2
+        return 1
+    fi
+}
+
 create_cluster(){
     export SKIP_CREATE="${SKIP_CREATE:-"false"}"
     if [[ ! "$SKIP_CREATE" == "true" ]]; then
@@ -226,6 +307,11 @@ create_cluster(){
         export MGMT_K8S_VERSION
         log "using AKS management cluster Kubernetes version: ${MGMT_K8S_VERSION}"
 
+        local -a management_auth_args=()
+        if [[ "${ENABLE_AAD}" == "true" ]]; then
+            management_auth_args=(--enable-aad --enable-azure-rbac)
+        fi
+
         log "create resource group and management cluster"
         if [[ "$(az group exists --name "${CLUSTER_NAME}" --output tsv)" == "false" ]]; then
             az group create --name "${CLUSTER_NAME}" --location "$AZURE_LOCATION" --tags creationTimestamp="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
@@ -237,6 +323,7 @@ create_cluster(){
                 --vm-set-type VirtualMachineScaleSets \
                 --kubernetes-version "${MGMT_K8S_VERSION}" \
                 --network-plugin azure \
+                "${management_auth_args[@]}" \
                 --tags creationTimestamp="$(date -u '+%Y-%m-%dT%H:%M:%SZ')")
             
             if [[ $output == *"AKSCapacityError"* ]]; then
@@ -254,6 +341,7 @@ create_cluster(){
                     --vm-set-type VirtualMachineScaleSets \
                     --kubernetes-version "${MGMT_K8S_VERSION}" \
                     --network-plugin azure \
+                    "${management_auth_args[@]}" \
                     --tags creationTimestamp="$(date -u '+%Y-%m-%dT%H:%M:%SZ')")
             fi
         else
@@ -263,8 +351,7 @@ create_cluster(){
             export AZURE_LOCATION
         fi
 
-        az aks get-credentials --resource-group "${CLUSTER_NAME}" --name "${CLUSTER_NAME}" -f "${MANAGEMENT_KUBECONFIG}" --overwrite-existing
-        export KUBECONFIG="${MANAGEMENT_KUBECONFIG}"
+        use_management_cluster
 
         # some scenarios require knowing the vnet configuration of the management cluster in order to work in a restricted networking environment
         aks_infra_rg_name=$(az aks show -g "${CLUSTER_NAME}" --name "${CLUSTER_NAME}" --query nodeResourceGroup --output tsv)
@@ -285,6 +372,10 @@ create_cluster(){
             sleep 5
         done
         export assignmentId # used in cleanup
+
+        if [[ "${ENABLE_AAD}" == "true" ]]; then
+            grant_management_cluster_access
+        fi
 
         log "Install cluster api azure onto management cluster"
         "$TOOLS_BIN_DIR"/clusterctl init --infrastructure azure
@@ -659,8 +750,7 @@ wait_for_nodes() {
 
     # switch KUBECONFIG to point to management cluster so we can check for provisioning status on
     # if any of the machines are in a failed state
-    az aks get-credentials --resource-group "${CLUSTER_NAME}" --name "${CLUSTER_NAME}" -f "${MANAGEMENT_KUBECONFIG}" --overwrite-existing
-    export KUBECONFIG="${MANAGEMENT_KUBECONFIG}"
+    use_management_cluster
 
     kubectl get AzureMachines --all-namespaces
     # Ensure that all nodes are registered with the API server before checking for readiness
@@ -820,6 +910,13 @@ set_ci_version() {
 EOF
     fi
 }
+
+if [[ "${ENABLE_AAD}" != "true" && "${ENABLE_AAD}" != "false" ]]; then
+    log "ERROR: ENABLE_AAD must be true or false (got: ${ENABLE_AAD})" >&2
+    exit 1
+fi
+
+install_kubelogin
 
 trap run_capz_e2e_cleanup EXIT
 main "$@"
