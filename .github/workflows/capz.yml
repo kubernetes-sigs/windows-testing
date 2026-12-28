@@ -87,6 +87,14 @@ jobs:
         pushd capz/gmsa/configuration
         go build -tags e2e .
         popd
+  capz-script-tests:
+    needs: changes
+    if: needs.changes.outputs.code_changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    - name: test run-capz-e2e.sh
+      run: ./capz/run-capz-e2e_test.sh
   capz-templates:
     needs: changes
     if: needs.changes.outputs.code_changed == 'true'

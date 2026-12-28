@@ -19,6 +19,40 @@ if [[ ! -d $AZURE_CLOUD_PROVIDER_ROOT ]]; then
     echo "Must have azure cloud provider repo present"
 fi
 
+# Role assignment IDs created for the management cluster identity, deleted during cleanup.
+ROLE_ASSIGNMENT_IDS=()
+# Workload resource group this run created (when it differs from CLUSTER_NAME), deleted during cleanup.
+CREATED_WORKLOAD_RESOURCE_GROUP=""
+# Whether this run created the management cluster's resource group (CLUSTER_NAME).
+CREATED_MANAGEMENT_RESOURCE_GROUP="false"
+
+# set_management_identity_role_scope sets and validates MANAGEMENT_IDENTITY_ROLE_SCOPE, the scope of the
+# roles granted to the management cluster identity, which CAPZ runs as and which the workload cluster
+# VMs also use:
+#   resource-group: roles on the resource groups and identities the run uses, plus Reader on the
+#                   subscription (default for this script's own e2e tests).
+#   subscription:   Contributor on the subscription (default when a post command is given, since
+#                   other projects' e2e suites may create or manage resources in other resource groups).
+# It runs before the cleanup trap is installed, so an invalid value fails before anything is created or
+# deleted.
+set_management_identity_role_scope() {
+    if [[ -z "${MANAGEMENT_IDENTITY_ROLE_SCOPE:-}" ]]; then
+        if [[ $# -gt 0 ]]; then
+            MANAGEMENT_IDENTITY_ROLE_SCOPE="subscription"
+        else
+            MANAGEMENT_IDENTITY_ROLE_SCOPE="resource-group"
+        fi
+    fi
+    case "${MANAGEMENT_IDENTITY_ROLE_SCOPE}" in
+        resource-group|subscription) ;;
+        *)
+            echo "ERROR: MANAGEMENT_IDENTITY_ROLE_SCOPE must be resource-group or subscription, got ${MANAGEMENT_IDENTITY_ROLE_SCOPE}" >&2
+            return 1
+            ;;
+    esac
+    export MANAGEMENT_IDENTITY_ROLE_SCOPE
+}
+
 main() {
     local -a post_command=("$@")
 
@@ -131,7 +165,7 @@ run_capz_e2e_cleanup() {
         capz::ci-build-kubernetes::cleanup || true
     fi
 
-    kubectl get nodes -owide
+    kubectl get nodes -owide || true
 
     # currently KUBECONFIG is set to the workload cluster so reset to the management cluster
     unset KUBECONFIG
@@ -158,16 +192,32 @@ run_capz_e2e_cleanup() {
 
     SKIP_CLEANUP="${SKIP_CLEANUP:-"false"}"
     if [[ ! "$SKIP_CLEANUP" == "true" ]]; then
-        log "removing role assignment if the RG is not locked"
+        log "removing role assignments if the RG is not locked"
         if ! az lock list --resource-group "$CLUSTER_NAME" --output json | jq -e '.[] | select(.level == "CanNotDelete")' > /dev/null; then
-            az role assignment delete --ids "$assignmentId" || true
+            for assignment_id in ${ROLE_ASSIGNMENT_IDS[@]+"${ROLE_ASSIGNMENT_IDS[@]}"}; do
+                az role assignment delete --ids "${assignment_id}" || true
+            done
         fi
 
-        log "deleting cluster"
-        az group delete --name "$CLUSTER_NAME" --no-wait -y --force-deletion-types=Microsoft.Compute/virtualMachines --force-deletion-types=Microsoft.Compute/virtualMachineScaleSets || true
+        # The management cluster's resource group is deleted if this run created it, or if this run reused
+        # an existing management cluster and got as far as granting it roles (the teardown it has always
+        # had). An existing group is left alone when the run failed before that, and when SKIP_CREATE=true.
+        if [[ "${SKIP_CREATE:-false}" == "true" ]]; then
+            log "SKIP_CREATE=true: not deleting resource group ${CLUSTER_NAME}, which this run did not create"
+        elif [[ "${CREATED_MANAGEMENT_RESOURCE_GROUP}" == "true" || ${#ROLE_ASSIGNMENT_IDS[@]} -gt 0 ]]; then
+            log "deleting cluster"
+            az group delete --name "$CLUSTER_NAME" --no-wait -y --force-deletion-types=Microsoft.Compute/virtualMachines --force-deletion-types=Microsoft.Compute/virtualMachineScaleSets || true
+        else
+            log "not deleting resource group ${CLUSTER_NAME}: this run did not create it and failed before granting it roles"
+        fi
 
-        # clean up GMSA NODE RG
-        if [[ -n ${GMSA:-} ]]; then
+        if [[ -n "${CREATED_WORKLOAD_RESOURCE_GROUP}" ]]; then
+            log "deleting workload resource group ${CREATED_WORKLOAD_RESOURCE_GROUP}, which this run created"
+            az group delete --name "${CREATED_WORKLOAD_RESOURCE_GROUP}" --no-wait -y --force-deletion-types=Microsoft.Compute/virtualMachines --force-deletion-types=Microsoft.Compute/virtualMachineScaleSets || true
+        fi
+
+        # clean up GMSA NODE RG, if this run got as far as creating it
+        if [[ -n ${GMSA:-} && -n ${GMSA_NODE_RG:-} ]]; then
             echo "Cleaning up gMSA resources $GMSA_NODE_RG with keyvault $GMSA_KEYVAULT_URL"
             az keyvault secret list --vault-name "${GMSA_KEYVAULT:-$CI_RG-gmsa-community}" --query "[? contains(name, '${GMSA_ID}')].name" -o tsv | while read -r secret ; do
                 az keyvault secret delete -n "$secret" --vault-name "${GMSA_KEYVAULT:-$CI_RG-gmsa-community}"
@@ -178,6 +228,75 @@ run_capz_e2e_cleanup() {
     else
         log "skipping clean up"
     fi
+}
+
+# assign_role grants a role to a service principal at a scope, retrying while a newly created
+# identity replicates, and records the assignment ID so cleanup can delete it.
+assign_role() {
+    local object_id="$1" role="$2" scope="$3"
+    local attempts=30 assignment_id=""
+    for ((i = 1; i <= attempts; i++)); do
+        if assignment_id=$(az role assignment create --assignee-object-id "${object_id}" --role "${role}" --scope "${scope}" \
+            --assignee-principal-type ServicePrincipal --output json | jq -r .id) && [[ -n "${assignment_id}" ]]; then
+            ROLE_ASSIGNMENT_IDS+=("${assignment_id}")
+            return 0
+        fi
+        log "role assignment of ${role} on ${scope} failed (attempt ${i}/${attempts}), retrying"
+        sleep 10
+    done
+    log "ERROR: unable to assign ${role} on ${scope}"
+    return 1
+}
+
+# assign_management_identity_roles grants the management cluster identity the roles CAPZ and the
+# workload cluster need, according to MANAGEMENT_IDENTITY_ROLE_SCOPE.
+assign_management_identity_roles() {
+    local object_id="$1"
+    local subscription_scope="/subscriptions/${AZURE_SUBSCRIPTION_ID}"
+
+    if [[ "${MANAGEMENT_IDENTITY_ROLE_SCOPE}" == "subscription" ]]; then
+        log "granting Contributor on the subscription to the management cluster identity"
+        assign_role "${object_id}" "Contributor" "${subscription_scope}"
+        # Kept for post commands that read it; this used to be the only assignment.
+        export assignmentId="${ROLE_ASSIGNMENT_IDS[0]}"
+        return
+    fi
+
+    # The workload cluster's resources (VNet, load balancers, VMs, disks) are created in the
+    # AzureCluster's resource group, which the templates set to AZURE_RESOURCE_GROUP or CLUSTER_NAME.
+    # Make sure it exists, since this identity can't create resource groups. A group created here is
+    # deleted during cleanup; a group that already existed is not.
+    local workload_rg="${AZURE_RESOURCE_GROUP:-${CLUSTER_NAME}}"
+    if [[ "$(az group exists --name "${workload_rg}" --output tsv)" == "false" ]]; then
+        az group create --name "${workload_rg}" --location "${AZURE_LOCATION}" --tags creationTimestamp="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+        CREATED_WORKLOAD_RESOURCE_GROUP="${workload_rg}"
+    fi
+    log "granting Contributor on resource group ${workload_rg} to the management cluster identity"
+    assign_role "${object_id}" "Contributor" "${subscription_scope}/resourceGroups/${workload_rg}"
+
+    # The templates attach USER_IDENTITY, which lives in the AKS node resource group, to the workload
+    # VMs. Attaching it requires permission to assign that identity.
+    log "granting Managed Identity Operator on ${USER_IDENTITY} to the management cluster identity"
+    assign_role "${object_id}" "Managed Identity Operator" "${USER_IDENTITY}"
+
+    # gMSA clusters peer their VNet with the domain controller's VNet in GMSA_NODE_RG, which needs
+    # write access to that VNet's peerings. Their Windows workers also attach two identities from CI_RG,
+    # which requires permission to assign each of them.
+    if [[ "${GMSA}" == "true" ]]; then
+        log "granting Network Contributor on resource group ${GMSA_NODE_RG} to the management cluster identity"
+        assign_role "${object_id}" "Network Contributor" "${subscription_scope}/resourceGroups/${GMSA_NODE_RG}"
+        local gmsa_identity
+        for gmsa_identity in cloud-provider-user-identity gmsa-user-identity; do
+            log "granting Managed Identity Operator on ${gmsa_identity} in ${CI_RG} to the management cluster identity"
+            assign_role "${object_id}" "Managed Identity Operator" \
+                "${subscription_scope}/resourceGroups/${CI_RG}/providers/Microsoft.ManagedIdentity/userAssignedIdentities/${gmsa_identity}"
+        done
+    fi
+
+    # Reader on the subscription lets CAPZ list VM SKUs for the region and read the compute gallery
+    # images the templates use, which live in other resource groups.
+    log "granting Reader on the subscription to the management cluster identity"
+    assign_role "${object_id}" "Reader" "${subscription_scope}"
 }
 
 create_cluster(){
@@ -229,6 +348,7 @@ create_cluster(){
         log "create resource group and management cluster"
         if [[ "$(az group exists --name "${CLUSTER_NAME}" --output tsv)" == "false" ]]; then
             az group create --name "${CLUSTER_NAME}" --location "$AZURE_LOCATION" --tags creationTimestamp="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            CREATED_MANAGEMENT_RESOURCE_GROUP="true"
             output=$(az aks create \
                 --resource-group "${CLUSTER_NAME}" \
                 --name "${CLUSTER_NAME}" \
@@ -246,6 +366,7 @@ create_cluster(){
                 export AZURE_LOCATION="${AZURE_LOCATION:-$(get_random_region)}"
                 export CLUSTER_NAME="${CLUSTER_NAME:-capz-conf-$(head /dev/urandom | LC_ALL=C tr -dc a-z0-9 | head -c 6 ; echo '')}"
                 az group create --name "${CLUSTER_NAME}" --location "$AZURE_LOCATION" --tags creationTimestamp="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+                CREATED_MANAGEMENT_RESOURCE_GROUP="true"
                 output=$(az aks create \
                     --resource-group "${CLUSTER_NAME}" \
                     --name "${CLUSTER_NAME}" \
@@ -273,18 +394,15 @@ create_cluster(){
         export AKS_VNET_NAME="${ask_vnet}"
 
         # In a prod set up we probably would want a separate identity for this operation but for ease of use we are re-using the one created by AKS for kubelet
-        log "applying role assignment to management cluster identity to have permissions to create workload cluster"
+        log "applying role assignments to management cluster identity to have permissions to create workload cluster"
         MANAGEMENT_IDENTITY=$(az aks show -n "${CLUSTER_NAME}" -g "${CLUSTER_NAME}" --output json | jq -r '.identityProfile.kubeletidentity.clientId')
         export MANAGEMENT_IDENTITY
         # For simplicity we will use the kubelet identity as the identity for the workload cluster as well
         USER_IDENTITY=$(az aks show -n "${CLUSTER_NAME}" -g "${CLUSTER_NAME}" --output json | jq -r '.identityProfile.kubeletidentity.resourceId')
         export USER_IDENTITY
-        
+
         objectId=$(az aks show -n "${CLUSTER_NAME}" -g "${CLUSTER_NAME}" --output json | jq -r '.identityProfile.kubeletidentity.objectId')
-        until assignmentId=$(az role assignment create --assignee-object-id "${objectId}" --role "Contributor" --scope "/subscriptions/${AZURE_SUBSCRIPTION_ID}" --assignee-principal-type ServicePrincipal --output json |jq -r .id); do
-            sleep 5
-        done
-        export assignmentId # used in cleanup
+        assign_management_identity_roles "${objectId}"
 
         log "Install cluster api azure onto management cluster"
         "$TOOLS_BIN_DIR"/clusterctl init --infrastructure azure
@@ -821,5 +939,8 @@ EOF
     fi
 }
 
-trap run_capz_e2e_cleanup EXIT
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    set_management_identity_role_scope "$@"
+    trap run_capz_e2e_cleanup EXIT
+    main "$@"
+fi

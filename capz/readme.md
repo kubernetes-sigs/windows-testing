@@ -66,11 +66,12 @@ export AZURE_SSH_PUBLIC_KEY_FILE="$HOME/.ssh/id_rsa.pub"
 | ------------- | ------------ |
 | `API_SERVER_FEATURE_GATES` | Comma-separated list of feature-gates and their values to pass to the kube-apiserver (Defaults to "") |
 | `AZURE_LOCATION` | The azure region to deploy resources into. If not specified a random region will be selected) |
+| `MANAGEMENT_IDENTITY_ROLE_SCOPE` | Scope of the roles granted to the management cluster identity, which CAPZ runs as and which the workload VMs use. `resource-group` (default without a post command) grants roles on the resource groups and identities the run uses, plus `Reader` on the subscription. `subscription` (default with a post command) grants `Contributor` on the subscription |
 | `KUBERNETES_VERSION` | Valid values are `latest` (default) and  `latest-1.xx` where x is valid kubernetes minor version such as `latest-1.24` |
 | `NODE_FEATURE_GATES` | Comma-seperated list of feature-gates and their values to pass to the kubelet (Defaults to "") |
 | `NODE_MACHINE_TYPE` | The [Azure vm size](https://learn.microsoft.com/en-us/azure/virtual-machines/sizes) to use for the nodes |
 | `RUN_SERIAL_TESTS` | If set to `true` then serial slow tests will be run with default ginkgo settings |
-| `SKIP_CREATE` | Don't create a cluster.  Must set `CLUSTER_NAME` and have current a workload cluster kubeconfig file with name `./"${CLUSTER_NAME}".kubeconfig` |
+| `SKIP_CREATE` | Don't create a cluster.  Must set `CLUSTER_NAME` and have current a workload cluster kubeconfig file with name `./"${CLUSTER_NAME}".kubeconfig`. Cleanup leaves that cluster's resource group in place |
 | `SKIP_LOG_COLLECTION` | If set to `true` don't collect logs from the cluster |
 | `SKIP_TEST` | If set to `true` only creates the cluster, will not run tests |
 | `SKIP_CLEANUP` | If set to `true` don't delete the cluster / resource group after script executions |
