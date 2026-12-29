@@ -625,6 +625,8 @@ spec:
       annotations:
         runtime: containerd
     spec:
+      additionalTags:
+        MustNotReusePreprovisionedVM: "true"
       identity: UserAssigned
       image:
         sharedGallery:
