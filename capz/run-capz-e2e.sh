@@ -474,6 +474,14 @@ wait_for_windows_machinedeployment() {
 }
 
 ensure_cloud_provider_taint_on_windows_nodes() {
+    # Azure can report a Windows VM as provisioned before Cloudbase-Init joins it to the
+    # cluster, so wait_for_nodes can return before the Windows nodes exist. A node that
+    # registers after this step is never tainted, and cloud-node-manager then skips it.
+    log "waiting for ${WINDOWS_WORKER_MACHINE_COUNT} Windows node(s) to register"
+    if ! timeout --foreground 900 bash -c "until [[ \$(kubectl get nodes -l kubernetes.io/os=windows -o name 2>/dev/null | wc -l) -ge ${WINDOWS_WORKER_MACHINE_COUNT} ]]; do sleep 10; done"; then
+        log "timed out waiting for ${WINDOWS_WORKER_MACHINE_COUNT} Windows node(s) to register"
+    fi
+
     log "tainting Windows nodes with node.cloudprovider.kubernetes.io/uninitialized=true:NoSchedule"
     
     local windows_nodes
