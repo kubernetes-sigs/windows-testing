@@ -1,2 +1,2 @@
-gcEtcdRegistry: k8sprow.azurecr.io/kubernetes-e2e-test-images
+gcEtcdRegistry: registry.k8s.io
 privateRegistry: e2eteam
